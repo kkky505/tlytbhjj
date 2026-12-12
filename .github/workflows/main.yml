@@ -1,0 +1,168 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Baixar o código
+        uses: actions/checkout@v7
+
+      - name: Instalar Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Instalar Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Instalar Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Montar a pasta www
+        shell: bash
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          set -euo pipefail
+          # Se você enviou o tlytb-app.zip para o repositório, ele é extraído aqui.
+          find . -maxdepth 2 -name "*.zip" -not -path "./node_modules/*" | while read -r z; do
+            echo "Extraindo $z"
+            unzip -o -q "$z" -d _extraido
+          done
+          IDX=$(find . -name index.html -not -path "./node_modules/*" -not -path "./www/*" -not -path "./android/*" | head -n 1)
+          if [ -z "$IDX" ]; then
+            echo "::error::index.html não foi encontrado. Envie o tlytb-app.zip (ou os arquivos dele) para o repositório."
+            ls -R
+            exit 1
+          fi
+          APP_DIR=$(dirname "$IDX")
+          echo "Pasta do app: $APP_DIR"
+          mkdir -p www
+          for f in index.html config.js manifest.webmanifest icon.svg icon-180.png icon-192.png icon-512.png; do
+            if [ -f "$APP_DIR/$f" ]; then
+              cp "$APP_DIR/$f" www/
+            else
+              echo "::warning::Arquivo ausente: $f"
+            fi
+          done
+          # Um config.js criado na raiz do repositório também vale.
+          if [ -f ./config.js ] && [ "$APP_DIR" != "." ]; then
+            cp ./config.js www/config.js
+            echo "Usando o config.js da raiz do repositório."
+          fi
+          # Se os segredos do Supabase existirem, eles substituem o config.js.
+          if [ -n "${SUPABASE_URL:-}" ] && [ -n "${SUPABASE_ANON_KEY:-}" ]; then
+            printf 'window.ONDAS_CONFIG={url:"%s",key:"%s"};\n' "$SUPABASE_URL" "$SUPABASE_ANON_KEY" > www/config.js
+            echo "config.js gerado a partir dos segredos."
+          else
+            echo "::warning::Segredos SUPABASE_URL e SUPABASE_ANON_KEY não definidos; usando o config.js do arquivo."
+          fi
+          ls -la www
+
+      - name: Instalar o Capacitor
+        run: |
+          npm init -y
+          npm install --no-audit --no-fund @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
+
+      - name: Criar o projeto Android
+        run: |
+          cat > capacitor.config.json <<'JSON'
+          {
+            "appId": "com.tlytb.app",
+            "appName": "TLYTB",
+            "webDir": "www",
+            "server": { "androidScheme": "https" }
+          }
+          JSON
+          npx cap add android
+          npx cap sync android
+
+      - name: Aplicar o ícone do TLYTB
+        run: |
+          python -m pip install --upgrade pillow
+          python3 - <<'PY'
+          from PIL import Image, ImageDraw
+          import os
+          res = "android/app/src/main/res"
+          BARS = [(132, 130), (228, 230), (324, 170)]
+
+          def draw(size, scale, bg):
+              S = 4
+              n = size * S
+              im = Image.new("RGBA", (n, n), bg)
+              d = ImageDraw.Draw(im)
+              u = n * scale / 512
+              off = n * (1 - scale) / 2
+              for x, h in BARS:
+                  d.rounded_rectangle(
+                      [off + x * u, off + (256 - h / 2) * u, off + (x + 56) * u, off + (256 + h / 2) * u],
+                      radius=28 * u, fill="white")
+              return im.resize((size, size), Image.LANCZOS)
+
+          legacy = {"mdpi": 48, "hdpi": 72, "xhdpi": 96, "xxhdpi": 144, "xxxhdpi": 192}
+          for dens, px in legacy.items():
+              folder = f"{res}/mipmap-{dens}"
+              os.makedirs(folder, exist_ok=True)
+              icon = draw(px, 1.0, (255, 0, 51, 255))
+              icon.save(f"{folder}/ic_launcher.png")
+              icon.save(f"{folder}/ic_launcher_round.png")
+              draw(px * 9 // 4, 0.8, (0, 0, 0, 0)).save(f"{folder}/ic_launcher_foreground.png")
+
+          os.makedirs(f"{res}/values", exist_ok=True)
+          with open(f"{res}/values/ic_launcher_background.xml", "w") as f:
+              f.write('<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">#FF0033</color>\n</resources>\n')
+          PY
+
+      - name: Usar espelho do Maven (evita o erro 429)
+        run: |
+          mkdir -p ~/.gradle
+          cat > ~/.gradle/init.gradle <<'GRADLE'
+          allprojects {
+            buildscript {
+              repositories {
+                maven { url 'https://maven-central.storage-download.googleapis.com/maven2/' }
+              }
+            }
+            repositories {
+              maven { url 'https://maven-central.storage-download.googleapis.com/maven2/' }
+            }
+          }
+          GRADLE
+
+      - name: Gerar o APK
+        working-directory: android
+        run: |
+          for i in 1 2 3; do
+            ./gradlew assembleDebug --no-daemon && exit 0
+            echo "Tentativa $i falhou. Aguardando 30s para tentar de novo..."
+            sleep 30
+          done
+          exit 1
+
+      - name: Guardar o APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: tlytb-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Publicar o APK numa Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp android/app/build/outputs/apk/debug/app-debug.apk TLYTB.apk
+          gh release delete apk-atual --yes --cleanup-tag || true
+          gh release create apk-atual TLYTB.apk --target "${{ github.sha }}" --latest --title "TLYTB (APK para Android)" --notes "Baixe o arquivo TLYTB.apk e instale no celular."
